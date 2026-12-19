@@ -3,9 +3,12 @@ import { randomUUID } from 'node:crypto'
 const jobs = new Map()
 let activeId = null
 
-const processingStages = [
-  'transcribing', 'analyzing_visuals', 'extracting_frames', 'analyzing_frames', 'generating_recipe', 'saving_recipe',
-]
+const nextStage = {
+  awaiting_transcription: 'transcribing',
+  transcribing: 'analyzing_visuals',
+  analyzing_visuals: 'generating_recipe',
+  generating_recipe: 'saving_recipe',
+}
 
 // Reserve before the first await. Uploads aren't visible as jobs until S3 succeeds.
 export function reserveUpload() {
@@ -34,20 +37,23 @@ export function findJob(id) {
   return jobs.get(id)
 }
 
-export function updateJob(id, { status, stage, reason, transcript, visualEvidence }) {
+export function updateJob(id, { status, stage, reason, transcript, visualEvidence, recipe }) {
   const job = findJob(id)
   if (!job) throw new Error('Job not found')
   if (id !== activeId) throw new Error('Job is already finished')
 
   let error = null
   if (status === 'processing') {
-    if (!processingStages.includes(stage)) throw new Error('Invalid processing stage')
+    if (!stage || nextStage[job.stage] !== stage) throw new Error('Invalid processing stage')
     if (stage === 'analyzing_visuals' && (job.stage !== 'transcribing' || !transcript)) {
       throw new Error('Visual analysis requires a transcript')
     }
+    if (stage === 'generating_recipe' && !Array.isArray(visualEvidence)) {
+      throw new Error('Recipe generation requires visual analysis')
+    }
   } else if (status === 'completed' && job.status === 'processing') {
-    if (job.stage !== 'analyzing_visuals' || !job.transcript || !Array.isArray(visualEvidence)) {
-      throw new Error('Both transcription and visual analysis must finish')
+    if (job.stage !== 'saving_recipe' || !recipe?.steps?.length || !recipe?.ingredients?.length) {
+      throw new Error('A saved recipe is required')
     }
     stage = 'done'
   } else if (status === 'failed') {
@@ -55,6 +61,9 @@ export function updateJob(id, { status, stage, reason, transcript, visualEvidenc
     error = reason === 'cancelled' ? 'Job cancelled' : 'Job failed'
     if (reason === 'transcription') error = 'Transcription failed'
     if (reason === 'visuals') error = 'Visual analysis failed'
+    if (reason === 'recipe') error = 'Recipe generation failed'
+    if (reason === 'storage') error = 'Recipe storage failed'
+    if (reason === 'cleanup') error = 'Upload cleanup failed'
     if (reason === 'no_audio') error = 'Video has no audio stream'
   } else {
     throw new Error('Invalid job transition')
@@ -63,7 +72,8 @@ export function updateJob(id, { status, stage, reason, transcript, visualEvidenc
   const updated = Object.freeze({
     ...job, status, stage, error, updatedAt: new Date().toISOString(),
     ...(status === 'processing' && stage === 'analyzing_visuals' ? { transcript } : {}),
-    ...(status === 'completed' ? { visualEvidence } : {}),
+    ...(status === 'processing' && stage === 'generating_recipe' ? { visualEvidence } : {}),
+    ...(status === 'completed' ? { recipe } : {}),
   })
   jobs.set(id, updated)
   if (status === 'failed' || status === 'completed') activeId = null

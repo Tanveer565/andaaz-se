@@ -13,9 +13,27 @@ import { findJob } from '../src/jobs/jobStore.js'
 
 const client = {
   async send({ input }) {
+    if (input.ContentType === 'application/json') return {}
     input.Body.resume()
     await once(input.Body, 'end')
   },
+}
+
+// Only the external Gemini stream is simulated. Strands and validation run normally.
+function recipeStream(draft) {
+  const content = { role: 'model', parts: [{ text: JSON.stringify(draft) }] }
+  const chunk = { candidates: [{ index: 0, finishReason: 'STOP', content }] }
+  return new Response(`data: ${JSON.stringify(chunk)}\n\n`, {
+    headers: { 'Content-Type': 'text/event-stream' },
+  })
+}
+
+function draftFor(name, id) {
+  return {
+    title: 'Test segment',
+    ingredients: [{ name, quantity: null, unit: null, evidenceIds: [id] }],
+    steps: [{ instruction: 'Add water.', evidenceIds: [id], cueId: null }],
+  }
 }
 
 const fixtures = await mkdtemp(join(tmpdir(), 'andaaz-media-'))
@@ -38,6 +56,10 @@ let base
 
 before(async () => {
   silent = await clip()
+  app.locals.recipe = {
+    apiKey: 'test-only', modelId: 'gemini-test',
+    fetch: async () => recipeStream(draftFor('पानी', 't1')),
+  }
   app.locals.transcription = {
     provider: 'gemini',
     visualInterval: 2,
@@ -56,7 +78,7 @@ before(async () => {
 })
 
 async function finished(id) {
-  for (let attempt = 0; attempt < 500; attempt++) {
+  for (let attempt = 0; attempt < 1500; attempt++) {
     const job = findJob(id)
     if (['completed', 'failed'].includes(job.status)) return job
     await new Promise(resolve => setTimeout(resolve, 10))
@@ -134,7 +156,7 @@ test('concurrent upload, queued and processing requests share one slot', async t
 })
 
 test('Gemini stores timestamped Hindi after S3 without exposing it in status', async t => {
-  const transcript = { language: 'hi', segments: [{ startMs: 20, endMs: 750, text: 'नमस्ते' }] }
+  const transcript = { language: 'hi', segments: [{ startMs: 20, endMs: 750, text: 'पानी डालें' }] }
   const models = app.locals.transcription.gemini.client.models
   const generate = t.mock.method(models, 'generateContent', async ({ config }) => ({
     text: JSON.stringify(config.responseJsonSchema.type === 'array' ? [] : transcript),
@@ -158,6 +180,7 @@ const mockObservation = {
 const reply = data => ({ text: JSON.stringify(data), candidates: [{ finishReason: 'STOP' }] })
 
 test('visual analysis follows transcription, retries 503 and retains estimates and uncertainty', async t => {
+  t.mock.method(app.locals.recipe, 'fetch', async () => recipeStream(draftFor('Synthetic test observation', 'f1')))
   const models = app.locals.transcription.gemini.client.models
   const pending = Promise.withResolvers()
   const started = Promise.withResolvers()
@@ -226,6 +249,134 @@ test('unknown job', async () => {
   const response = await fetch(base + '/jobs/missing')
   assert.equal(response.status, 404)
   assert.ok((await response.json()).error)
+  assert.equal((await fetch(base + '/jobs/missing/recipe')).status, 404)
+})
+
+function recipeInputs(t) {
+  const transcript = { language: 'hi', segments: [
+    { startMs: 50, endMs: 800, text: 'दो चम्मच पानी डालें' },
+    { startMs: 1000, endMs: 2400, text: 'एक करछी बटर फैलाएं' },
+  ] }
+  const observations = [{ ...mockObservation, frameId: 'f2', observation: 'A ladle spreads batter' }]
+  t.mock.method(app.locals.transcription.gemini.client.models, 'generateContent', async ({ config }) =>
+    reply(config.responseJsonSchema.type === 'array' ? observations : transcript))
+  const draft = draftFor('पानी', 't1')
+  draft.steps.push({ instruction: 'Spread the mixture.', evidenceIds: ['t2', 'f1'], cueId: null })
+  return { transcript, draft }
+}
+
+test('recipe is available only after validation and private S3 persistence', async t => {
+  const { transcript, draft } = recipeInputs(t)
+  const generating = Promise.withResolvers()
+  const saving = Promise.withResolvers()
+  const releaseAgent = Promise.withResolvers()
+  const releaseStorage = Promise.withResolvers()
+  t.mock.method(app.locals.recipe, 'fetch', async () => {
+    generating.resolve()
+    await releaseAgent.promise
+    return recipeStream(draft)
+  })
+  const send = client.send
+  let stored
+  t.mock.method(client, 'send', async command => {
+    if (command.input.ContentType !== 'application/json') return send(command)
+    stored = command.input
+    saving.resolve()
+    await releaseStorage.promise
+  })
+  const { jobId } = await post(form(await clip({ seconds: 3, audio: true })), 202)
+  const url = base + '/jobs/' + jobId
+  const done = finished(jobId)
+  try {
+    await Promise.race([generating.promise, done])
+    assert.deepEqual(await (await fetch(url)).json(), {
+      jobId, status: 'processing', stage: 'generating_recipe', error: null,
+    })
+    assert.deepEqual(await readdir(root), [])
+    assert.equal((await fetch(url + '/recipe')).status, 409)
+    await post(form(), 429)
+    releaseAgent.resolve()
+    await Promise.race([saving.promise, done])
+    assert.equal(findJob(jobId).stage, 'saving_recipe')
+    assert.equal((await fetch(url + '/recipe')).status, 409)
+    assert.equal(stored.Key, `jobs/${jobId}/recipe.json`)
+    assert.equal(stored.ACL, undefined)
+  } finally {
+    releaseAgent.resolve()
+    releaseStorage.resolve()
+  }
+  const job = await done
+  assert.equal(job.status, 'completed')
+  assert.deepEqual(job.transcript, transcript)
+  assert.equal(job.visualEvidence[0].timestampMs, 2000)
+  const response = await fetch(url + '/recipe')
+  assert.equal(response.status, 200)
+  const recipe = await response.json()
+  assert.deepEqual(recipe, job.recipe)
+  assert.deepEqual(recipe, JSON.parse(stored.Body))
+  assert.equal(recipe.ingredients[0].measurements[0].quote, 'दो चम्मच पानी')
+  assert.equal(recipe.steps[1].startSeconds, 1)
+  assert.equal(recipe.steps[1].endSeconds, 2.4)
+  assert.equal(recipe.steps[1].certainty, 'unknown')
+  assert.equal(recipe.evidence.find(e => e.id === 'f1').uncertainty, mockObservation.uncertainty)
+  assert.deepEqual(recipe.conflicts[0].frameIds, ['f1'])
+  assert.ok(recipe.questions.some(q => q.question === recipe.conflicts[0].question))
+  assert.deepEqual(await (await fetch(url)).json(), { jobId, status: 'completed', stage: 'done', error: null })
+})
+
+test('temporary Gemini 503 retries through Strands and saves once', async t => {
+  const { draft } = recipeInputs(t)
+  let attempts = 0
+  t.mock.method(app.locals.recipe, 'fetch', async () => {
+    if (++attempts === 1) {
+      const error = { code: 503, status: 'UNAVAILABLE', message: 'Temporary service error' }
+      return Response.json({ error }, { status: 503 })
+    }
+    return recipeStream(draft)
+  })
+  const send = t.mock.method(client, 'send')
+  const { jobId } = await post(form(await clip({ seconds: 3, audio: true })), 202)
+  const job = await finished(jobId)
+  assert.equal(attempts, 2)
+  assert.equal(job.status, 'completed')
+  assert.equal(send.mock.callCount(), 2)
+})
+
+test('invalid citations exhaust one repair and never publish a recipe', async t => {
+  const { draft } = recipeInputs(t)
+  draft.steps[0].evidenceIds = ['t999']
+  const invoke = t.mock.method(app.locals.recipe, 'fetch', async () => recipeStream(draft))
+  const send = t.mock.method(client, 'send')
+  const { jobId } = await post(form(await clip({ seconds: 3, audio: true })), 202)
+  const job = await finished(jobId)
+  assert.equal(invoke.mock.callCount(), 2)
+  assert.equal(send.mock.callCount(), 1)
+  assert.equal(job.status, 'failed')
+  assert.equal(job.stage, 'generating_recipe')
+  assert.equal(job.error, 'Recipe generation failed')
+  assert.equal(job.recipe, undefined)
+  assert.ok(job.transcript && job.visualEvidence)
+  assert.equal((await fetch(base + '/jobs/' + jobId + '/recipe')).status, 409)
+  await post(form(), 202)
+})
+
+test('recipe persistence failure retains inputs and releases the active slot', async t => {
+  const { draft } = recipeInputs(t)
+  t.mock.method(app.locals.recipe, 'fetch', async () => recipeStream(draft))
+  const send = client.send
+  t.mock.method(client, 'send', async command => {
+    if (command.input.ContentType === 'application/json') throw new Error('private storage details')
+    return send(command)
+  })
+  const { jobId } = await post(form(await clip({ seconds: 3, audio: true })), 202)
+  const job = await finished(jobId)
+  assert.equal(job.status, 'failed')
+  assert.equal(job.stage, 'saving_recipe')
+  assert.equal(job.error, 'Recipe storage failed')
+  assert.equal(job.recipe, undefined)
+  assert.ok(job.transcript && job.visualEvidence)
+  assert.equal((await fetch(base + '/jobs/' + jobId + '/recipe')).status, 409)
+  await post(form(), 202)
 })
 
 test('streams a private MP4 before accepting the job and cleaning up', async t => {

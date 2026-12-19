@@ -1,14 +1,14 @@
 import dotenv from 'dotenv'
-import { transcribeWhisper } from '../src/services/whisper.service.js'
+import { resolve } from 'node:path'
+import { inspectVideo } from '../src/services/frames.service.js'
+import { transcribeVideo } from '../src/services/transcribe.service.js'
 
 dotenv.config({ path: new URL('../.env', import.meta.url), quiet: true })
 
 async function main() {
-  const usePrompt = process.argv[3] === '--hindi-prompt'
-  if (process.argv.length !== (usePrompt ? 4 : 3)) {
-    throw new Error('Usage: npm run smoke:transcribe -- "video.mp4" [--hindi-prompt]')
-  }
-  return transcribeWhisper(process.argv[2], usePrompt)
+  if (process.argv.length !== 3) throw new Error('Usage: npm run smoke:transcribe -- "video.mp4"')
+  const input = resolve(process.argv[2])
+  return transcribeVideo(input, await inspectVideo(input))
 }
 
 main().then(result => console.log(JSON.stringify(result, null, 2))).catch(error => {

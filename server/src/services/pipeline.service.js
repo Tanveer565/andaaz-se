@@ -2,6 +2,7 @@ import { rm } from 'node:fs/promises'
 import { updateJob } from '../jobs/jobStore.js'
 import { geminiConfig, transcribe, validateTranscript } from './gemini.service.js'
 import { transcribeWhisper } from './whisper.service.js'
+import { analyzeVisuals } from './visual.service.js'
 
 async function transcribeVideo(path, metadata, options = {}) {
   const provider = options.provider ?? process.env.TRANSCRIPTION_PROVIDER?.trim() ?? 'gemini'
@@ -16,19 +17,24 @@ async function transcribeVideo(path, metadata, options = {}) {
 
 export async function processJob(job, path, directory, options) {
   const { jobId, videoMetadata } = job
-  let transcript
+  let visualEvidence
+  let reason = videoMetadata.hasAudio ? 'transcription' : 'no_audio'
   try {
     try {
       updateJob(jobId, { status: 'processing', stage: 'transcribing' })
       if (!videoMetadata.hasAudio) throw new Error('Missing audio')
-      transcript = await transcribeVideo(path, videoMetadata, options)
+      const transcript = await transcribeVideo(path, videoMetadata, options)
+      updateJob(jobId, { status: 'processing', stage: 'analyzing_visuals', transcript })
+      reason = 'visuals'
+      const visuals = await analyzeVisuals(path, options?.gemini ?? geminiConfig(), {
+        metadata: videoMetadata, tempRoot: directory, interval: options?.visualInterval,
+      })
+      visualEvidence = visuals.evidence
     } finally {
       await rm(directory, { recursive: true, force: true, maxRetries: 3 })
     }
   } catch {
-    return updateJob(jobId, {
-      status: 'failed', reason: videoMetadata.hasAudio ? 'transcription' : 'no_audio',
-    })
+    return updateJob(jobId, { status: 'failed', reason })
   }
-  return updateJob(jobId, { status: 'completed', transcript })
+  return updateJob(jobId, { status: 'completed', visualEvidence })
 }

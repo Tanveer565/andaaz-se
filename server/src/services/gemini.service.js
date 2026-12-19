@@ -2,10 +2,25 @@ import { execFile } from 'node:child_process'
 import { mkdir, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { promisify } from 'node:util'
+import { setTimeout as wait } from 'node:timers/promises'
 import { GoogleGenAI } from '@google/genai'
 import { inspectVideo } from './frames.service.js'
 
 const run = promisify(execFile)
+
+export async function generateWithRetry(client, request, sleep = wait) {
+  const signal = request.config.abortSignal
+  for (let attempt = 0; ; attempt++) {
+    signal.throwIfAborted()
+    try {
+      return await client.models.generateContent(request)
+    } catch (error) {
+      if (attempt >= 3 || ![429, 500, 502, 503, 504].includes(error.status)) throw error
+      await sleep(1000 * 2 ** attempt, undefined, { signal })
+    }
+  }
+}
+
 const schema = {
   type: 'object', required: ['language', 'segments'], additionalProperties: false,
   properties: {
@@ -56,7 +71,7 @@ export async function transcribe(client, model, input, outputDir, metadata) {
   ], { encoding: 'buffer', maxBuffer: 5_000_000, timeout: 60_000, windowsHide: true })
     .catch(() => { throw new Error('FFmpeg audio extraction failed or timed out') })
 
-  const response = await client.models.generateContent({
+  const response = await generateWithRetry(client, {
     model,
     contents: [
       { inlineData: { mimeType: 'audio/wav', data: stdout.toString('base64') } },
@@ -94,5 +109,7 @@ export function geminiConfig() {
   const apiKey = process.env.GEMINI_API_KEY?.trim()
   const model = process.env.GEMINI_MODEL?.trim()
   if (!apiKey || !model) throw new Error('Set GEMINI_API_KEY and GEMINI_MODEL in server/.env')
-  return { client: new GoogleGenAI({ apiKey, httpOptions: { timeout: 180_000 } }), model }
+  // Keep retries in one place so SDK retries cannot multiply the request budget.
+  const httpOptions = { timeout: 180_000, retryOptions: { attempts: 1 } }
+  return { client: new GoogleGenAI({ apiKey, httpOptions }), model }
 }

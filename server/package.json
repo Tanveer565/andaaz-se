@@ -9,6 +9,7 @@
     "smoke:s3": "node scripts/smoke-aws.js",
     "smoke:transcribe": "node scripts/smoke-transcribe.js",
     "smoke:gemini": "node scripts/smoke-gemini.js",
+    "smoke:visual": "node scripts/smoke-visual.js",
     "smoke:bedrock": "node scripts/smoke-bedrock.js"
   },
   "dependencies": {

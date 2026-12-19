@@ -4,7 +4,22 @@ import { execFileSync } from 'node:child_process'
 import { mkdtemp, readFile, readdir, rm } from 'node:fs/promises'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
-import { transcribe, validateTranscript } from '../src/services/gemini.service.js'
+import { generateWithRetry, transcribe, validateTranscript } from '../src/services/gemini.service.js'
+
+test('Gemini backoff is bounded and skips permanent errors', async () => {
+  for (const status of [503, 429, 403]) {
+    const delays = []
+    let calls = 0
+    const client = { models: { async generateContent() {
+      calls++
+      throw Object.assign(new Error('API failure'), { status })
+    } } }
+    const config = { abortSignal: AbortSignal.timeout(5000) }
+    await assert.rejects(generateWithRetry(client, { config }, ms => delays.push(ms)), { status })
+    assert.deepEqual(delays, status === 403 ? [] : [1000, 2000, 4000])
+    assert.equal(calls, delays.length + 1)
+  }
+})
 
 test('validates script, structure and ordered timestamps without rewriting text', () => {
   const segment = { startMs: 0, endMs: 500, text: 'नमस्ते।' }

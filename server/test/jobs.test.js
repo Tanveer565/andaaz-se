@@ -40,9 +40,11 @@ before(async () => {
   silent = await clip()
   app.locals.transcription = {
     provider: 'gemini',
+    visualInterval: 2,
     gemini: { model: 'mock', client: { models: {
-      async generateContent() {
-        return { text: JSON.stringify({ language: 'hi', segments: [] }), candidates: [{ finishReason: 'STOP' }] }
+      async generateContent({ config }) {
+        const result = config.responseJsonSchema.type === 'array' ? [] : { language: 'hi', segments: [] }
+        return { text: JSON.stringify(result), candidates: [{ finishReason: 'STOP' }] }
       },
     } } },
   }
@@ -134,16 +136,72 @@ test('concurrent upload, queued and processing requests share one slot', async t
 test('Gemini stores timestamped Hindi after S3 without exposing it in status', async t => {
   const transcript = { language: 'hi', segments: [{ startMs: 20, endMs: 750, text: 'नमस्ते' }] }
   const models = app.locals.transcription.gemini.client.models
-  const generate = t.mock.method(models, 'generateContent', async () => ({
-    text: JSON.stringify(transcript), candidates: [{ finishReason: 'STOP' }],
+  const generate = t.mock.method(models, 'generateContent', async ({ config }) => ({
+    text: JSON.stringify(config.responseJsonSchema.type === 'array' ? [] : transcript),
+    candidates: [{ finishReason: 'STOP' }],
   }))
   const { jobId } = await post(form(await clip({ audio: true })), 202)
   const job = await finished(jobId)
-  assert.equal(generate.mock.callCount(), 1)
+  assert.equal(generate.mock.callCount(), 2)
+  assert.deepEqual(job.visualEvidence, [])
   assert.equal(job.s3Key, `jobs/${jobId}/input.mp4`)
   assert.deepEqual(job.transcript, transcript)
   const response = await fetch(base + '/jobs/' + jobId)
   assert.deepEqual(await response.json(), { jobId, status: 'completed', stage: 'done', error: null })
+})
+
+const mockTranscript = { language: 'hi', segments: [] }
+const mockObservation = {
+  category: 'ingredient', observation: 'Synthetic test observation',
+  estimatedQuantity: '1 piece', uncertainty: 'Exact size unknown',
+}
+const reply = data => ({ text: JSON.stringify(data), candidates: [{ finishReason: 'STOP' }] })
+
+test('visual analysis follows transcription, retries 503 and retains estimates and uncertainty', async t => {
+  const models = app.locals.transcription.gemini.client.models
+  const pending = Promise.withResolvers()
+  const started = Promise.withResolvers()
+  let attempts = 0
+  t.mock.method(models, 'generateContent', async ({ config }) => {
+    if (config.responseJsonSchema.type !== 'array') return reply(mockTranscript)
+    started.resolve()
+    await pending.promise
+    if (++attempts === 1) throw Object.assign(new Error('unavailable'), { status: 503 })
+    return reply([{ frameId: 'f2', ...mockObservation }])
+  })
+  const { jobId } = await post(form(await clip({ seconds: 3, audio: true })), 202)
+  try {
+    await Promise.race([started.promise, finished(jobId)])
+    const response = await fetch(base + '/jobs/' + jobId)
+    assert.deepEqual(await response.json(), { jobId, status: 'processing', stage: 'analyzing_visuals', error: null })
+    assert.deepEqual(findJob(jobId).transcript, mockTranscript)
+    assert.equal(findJob(jobId).visualEvidence, undefined)
+    await post(form(), 429)
+  } finally {
+    pending.resolve()
+  }
+  const job = await finished(jobId)
+  assert.equal(attempts, 2)
+  assert.equal(job.status, 'completed')
+  assert.deepEqual(job.visualEvidence, [{ timestampMs: 2000, ...mockObservation }])
+})
+
+test('invalid later batch fails without storing partial evidence or losing the transcript', async t => {
+  const models = app.locals.transcription.gemini.client.models
+  const generate = t.mock.method(models, 'generateContent', async ({ config }) => {
+    if (config.responseJsonSchema.type !== 'array') return reply(mockTranscript)
+    return reply([{ frameId: 'f1', ...mockObservation }])
+  })
+  const { jobId } = await post(form(await clip({ seconds: 7, audio: true })), 202)
+  const job = await finished(jobId)
+  assert.equal(generate.mock.callCount(), 3)
+  assert.equal(job.status, 'failed')
+  assert.equal(job.stage, 'analyzing_visuals')
+  assert.equal(job.error, 'Visual analysis failed')
+  assert.deepEqual(job.transcript, mockTranscript)
+  assert.equal(job.visualEvidence, undefined)
+  assert.deepEqual(await readdir(root), [])
+  await post(form(), 202)
 })
 
 test('timeouts and malformed Gemini results fail safely and release the slot', async t => {

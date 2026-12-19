@@ -1,0 +1,22 @@
+{
+  "name": "andaaz-se-server",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "node --test",
+    "dev": "node --watch src/server.js",
+    "start": "node src/server.js",
+    "smoke:s3": "node scripts/smoke-aws.js",
+    "smoke:transcribe": "node scripts/smoke-transcribe.js",
+    "smoke:gemini": "node scripts/smoke-gemini.js",
+    "smoke:bedrock": "node scripts/smoke-bedrock.js"
+  },
+  "dependencies": {
+    "@aws-sdk/client-bedrock-runtime": "^3.1193.0",
+    "@aws-sdk/client-s3": "^3.1193.0",
+    "@google/genai": "^3.12.0",
+    "dotenv": "^18.0.10",
+    "express": "^5.1.0",
+    "multer": "^2.5.0"
+  }
+}

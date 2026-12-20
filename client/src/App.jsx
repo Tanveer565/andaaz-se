@@ -34,7 +34,7 @@ export default function App() {
       </header>
       <main>
         <section className="intro">
-          <h1>Your video,<br/><em>your recipe.</em></h1>
+          <h1>Watch less,<br/><em>Cook more.</em></h1>
           <p>Upload a cooking video in Hindi to see the ingredients, quantities and cooking steps in one place.</p>
           <img src={kitchen} alt="" />
         </section>
